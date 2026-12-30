@@ -212,6 +212,9 @@ def parse_charger_state(message: str) -> dict:
 
 # Seconds to wait for the charger at each step of an exchange.
 READ_TIMEOUT = 10
+# After a timer command: how long to stay connected for a frame with the new clock, and how close it must be.
+TIMER_CONFIRM_TIMEOUT = 10
+TIMER_CONFIRM_TOLERANCE_S = 3
 
 
 def _describe(exc: BaseException) -> str:
@@ -236,7 +239,17 @@ class ElectroSLocalApi:
         self._lock = asyncio.Lock()
 
     async def _ws_communicate(self, message: str | None = None) -> str | None:
-        """One exchange: open a WebSocket, optionally send a message, read one frame, close it properly.
+        """One exchange: open a WebSocket, optionally send a message, read one frame, close it properly."""
+
+        async def talk(reader, writer) -> str | None:
+            if message is not None:
+                await self._send_ws_frame(writer, message)
+            return await self._recv_ws_frame(reader)
+
+        return await self._with_connection(talk)
+
+    async def _with_connection(self, talk):
+        """Open a WebSocket, run talk(reader, writer) on it, close it properly.
 
         One at a time, and the socket is always closed (also on a timeout or error), with a WebSocket close
         frame first, so no half-open connections are left in the charger.
@@ -247,7 +260,8 @@ class ElectroSLocalApi:
                 timeout=READ_TIMEOUT,
             )
             try:
-                return await self._exchange(reader, writer, message)
+                await self._upgrade(reader, writer)
+                return await talk(reader, writer)
             finally:
                 await self._close(writer)
 
@@ -266,7 +280,7 @@ class ElectroSLocalApi:
         except Exception:  # noqa: BLE001
             pass
 
-    async def _exchange(self, reader, writer, message: str | None) -> str | None:
+    async def _upgrade(self, reader, writer) -> None:
         key = base64.b64encode(os.urandom(16)).decode()
 
         request = (
@@ -292,12 +306,47 @@ class ElectroSLocalApi:
         if b"101 Switching Protocols" not in response:
             raise RuntimeError(f"WebSocket upgrade failed: {response[:200]}")
 
-        # Send command if provided
-        if message is not None:
-            await self._send_ws_frame(writer, message)
+    async def _send_timer_like_page(self, now: datetime, timer: tuple[time, time] | None) -> None:
+        """Send the timer command the way the charger's web page does.
 
-        # Receive one frame (the status update)
-        return await self._recv_ws_frame(reader)
+        Sent right after connecting and followed by a disconnect, the command stored the timer but no longer
+        set the clock (20.-30.12.2026), while the same text from the web page did. The page is already
+        receiving frames when it sends, answers each with "OK" and stays connected, so do the same: wait for
+        a frame, send, and stay until a frame shows the new clock and timer (or TIMER_CONFIRM_TIMEOUT).
+        """
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+
+        def current() -> datetime:  # `now`, plus the time spent on connecting and waiting
+            return now + timedelta(seconds=loop.time() - started)
+
+        async def next_text(reader, writer) -> str:
+            while (text := await self._recv_ws_frame(reader)) is None:
+                pass
+            await self._send_ws_frame(writer, "OK")
+            return text
+
+        async def talk(reader, writer) -> None:
+            async with asyncio.timeout(READ_TIMEOUT):
+                await next_text(reader, writer)
+            await self._send_ws_frame(writer, build_timer_command(current(), timer))
+            # The command is out: from here nothing is a failed delivery, the coordinator checks the result.
+            try:
+                async with asyncio.timeout(TIMER_CONFIRM_TIMEOUT):
+                    while True:
+                        state = parse_charger_state(await next_text(reader, writer))
+                        clock = state["clock"]
+                        if (
+                            clock is not None
+                            and state["timer_valid"]
+                            and state["timer"] == timer
+                            and abs((clock - current()).total_seconds()) <= TIMER_CONFIRM_TOLERANCE_S
+                        ):
+                            return
+            except (TimeoutError, EOFError, OSError) as exc:
+                _LOGGER.debug("No frame with the new clock after the timer command: %s", _describe(exc))
+
+        await self._with_connection(talk)
 
     async def _send_ws_frame(self, writer, text: str) -> None:
         """Send a masked WebSocket text frame."""
@@ -386,7 +435,7 @@ class ElectroSLocalApi:
     async def set_timer(self, now: datetime, timer: tuple[time, time] | None) -> bool:
         """Set the charger clock to `now` and set (or, with None, clear) the timer."""
         try:
-            await self._ws_communicate(message=build_timer_command(now, timer))
+            await self._send_timer_like_page(now, timer)
             _LOGGER.info(
                 "Local: sent timer %s with clock %s",
                 f"{timer[0]:%H:%M}-{timer[1]:%H:%M}" if timer else "off",

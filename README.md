@@ -90,7 +90,7 @@ Connects directly to the charger's built-in WebSocket server (`ws://<ip>/ws`).
 No login required. Commands:
 - Start: `start\n{index}\n0`
 - Stop: `stop`
-- Timer (the same command as "Задати" on the charger's web page; used by the actions below): `datetime\n<D.MM.YYYYTHH:MM:SS>\n<HH:MM start>\n<HH:MM stop>\n`, empty times = timer off. The same command also sets the charger clock.
+- Timer (the same command as "Задати" on the charger's web page; used by the actions below): `datetime\n<D.MM.YYYYTHH:MM:SS>\n<HH:MM start>\n<HH:MM stop>\n`, empty times = timer off. The same command also sets the charger clock. It is sent the way the page does it: after the first state frame, with the connection kept open until a frame shows the new clock.
 
 Fields of the state frame, counted from the line `electros.org.ua`: +3 configured amps, +4 status code, +6 voltage, +8 power ×10, +11 charger clock, +22 / +23 timer start / stop, +26 event log (`HH:MM:SS code ...`).
 

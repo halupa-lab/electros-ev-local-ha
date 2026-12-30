@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.10.1
+
+- Fix: the timer command sets the charger clock again. The charger kept the timer but ignored the time when the command was sent right after connecting and the connection was closed at once. The integration now does what the charger's web page does: it waits for a state frame, sends the command and stays connected until a frame shows the new clock (at most 10 s).
+
 ## v1.10.0
 
 - Gentler on the charger's small web server: one connection at a time (polls and commands wait for each other), and every connection is closed properly, with a WebSocket close frame, also after a timeout or an error (before, a timed-out connection was left open and nothing said goodbye).
